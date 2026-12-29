@@ -1,0 +1,17 @@
+[project]
+name = "helium-work"
+version = "0.1.0"
+description = "Document and web readers for the hw CLI"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "certifi>=2026.11.20",
+    "curl-cffi==0.17.1",
+    "lxml==6.2.1",
+    "pillow==13.0.0",
+    "pymupdf==1.28.2",
+    "selectolax==1.0.2",
+    "yt-dlp==2026.12.12",
+]
+
+[tool.uv]
+package = false

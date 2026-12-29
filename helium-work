@@ -1,0 +1,998 @@
+#!/usr/bin/env node
+import { execFileSync, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  BROWSE_BIN,
+  DEFAULT_DAEMON_PORT,
+  DEFAULT_PROFILE_DIR,
+  HELIUM_BIN,
+  OPENSSL_BIN,
+  PYTHON_BIN,
+  WEB_PYTHON,
+  applyLoopbackNoProxyToProcess,
+  computeSpkiPin,
+  getProxyConfig,
+  parsePositiveFloat,
+  parsePositiveInt,
+  parseViewport,
+  resolvePlaywrightCorePath,
+  shouldBlockTelemetry,
+  validateHttpUrl,
+} from './helium-work-lib/config.mjs';
+import {
+  headlessBeforeAfter,
+  headlessCss,
+  headlessEval,
+  headlessScript,
+  headlessShot,
+} from './helium-work-lib/headless.mjs';
+import {
+  getBrowseSettingsSafe,
+  getBrowseStatusRaw,
+  liveCss,
+  liveEval,
+  liveGhUpload,
+  liveScript,
+  liveShot,
+  runBrowseSync,
+} from './helium-work-lib/live.mjs';
+import { movedToLogin } from './helium-work-lib/page-text.mjs';
+import {
+  getDaemonStatus,
+  isManagedClone,
+  listHeadlessHeliumProcesses,
+  listProcessesUsingProfile,
+  pruneOrphans,
+  startDaemon,
+  stopDaemon,
+} from './helium-work-lib/process.mjs';
+import {
+  findCookiesDb,
+  inspectProfileCookies,
+  listCloneDirs,
+  validateProfileDir,
+} from './helium-work-lib/profile.mjs';
+import { ensureTor, getTorStatus, isOnionUrl, stopTor, torIdentity } from './helium-work-lib/tor.mjs';
+import { failures, find, findPictures, formatFind, formatPage, formatPictures, goesLive, looksLikePath, looksLikeUrl, read, resolveTarget, savePictures } from './helium-work-lib/web.mjs';
+
+applyLoopbackNoProxyToProcess();
+
+const HELP = `helium-work (hw) — search, read and drive the web through Helium
+
+USAGE
+  helium-work "<words>"              Search the web
+  helium-work <url>                  Read a page
+  helium-work <command> [args...] [options]
+
+SEARCH AND READ (picks the route itself)
+  find <words...> [-n 10] [--site example.com] [--since d|w|m|y] [--read N [--outline] [--filter text] [--fresh]] [--onion | --images] [--anon] [--json]
+      Search the web. --read N also reads the top N results. --onion searches onion sites over tor.
+      --site also takes a part of a site, such as github.com/python or r/Oman. Reddit and X are then asked by their own
+      search too, in your signed-in Helium; --anon keeps your session out of it.
+      --images searches pictures; --save-images <folder> also saves them, with overview.jpg showing all at once.
+
+  read <url|file|result#>... [--outline] [--filter text] [--links] [--images] [--max 20000] [--out file] [--raw] [--fresh] [--json]
+       [--pages 3-5] [--live | --http | --anon | --tor [--js]]
+      Print a page, or a file on this Mac, as text: articles, apps, PDFs and scans, pictures, Word, Excel and PowerPoint
+      files, e-books, saved mail, notebooks, JSON, Google Docs and YouTube transcripts. Where a page only
+      shows a file, as on Drive, Dropbox, SharePoint, Hugging Face or GitHub, that file is read, and documents set into a
+      page are read along with it. #L10-L20 at the end of an address gives only those lines.
+      Tries a plain request, then your signed-in Helium in a background tab if the site blocks that, needs JavaScript or
+      a login. If a site is down or refuses everybody, the Internet Archive's newest copy comes instead, with its date.
+      .onion addresses go over tor, which never sees your session. --anon keeps your session out of it.
+      --images lists the page's pictures. --save-images <folder> saves them as files, together with a photo of
+      each chart, or a PDF's pages, or frames from a whole YouTube video, and overview.jpg shows all at once.
+      --pages 8 or 3-5,9 reads and saves only those pages of a PDF, or slides, sheets or parts of a book. Up to four
+      pages of a PDF are saved large enough to zoom in on.
+      --raw gives the body exactly as sent, or with --live the page's HTML after its JavaScript ran.
+      --outline lists headings and page, slide or sheet labels. --filter "words" gives matching sections, or matching
+      lines with context if no heading matches. Both work with find --read and can be combined to search headings.
+      A page read in the last minute is reused; --fresh reads it again. Onion pages are never kept.
+
+  open <url|result#>
+      Open a page in your visible Helium window.
+
+  tor [status|start|stop|new]
+      Tor starts by itself when an onion page needs it and stops after 15 idle minutes. \`new\` switches circuits.
+
+BROWSER TIERS
+  --headless   Use a temporary Helium profile, with a copy of the test session if configured.
+  --live       Use the paired Helium profile through browse in temporary background tabs.
+
+COMMANDS
+  status [--json]
+      Show both tiers: Helium binary, test profile cookie domains (counts only), SPKI proxy pin,
+      daemon state, active/orphaned headless processes, and live browse extension state.
+
+  doctor [--json]
+      Run full health checks across both tiers with actionable diagnostics (exit 0 = healthy).
+
+  prune [--dry-run] [--all] [--json]
+      Clean up orphaned hw processes and stale temporary profiles. Keeps the active daemon unless --all.
+
+  daemon <start|stop|status|ws> [--port 19222] [--master] [--json]
+      Manage a persistent background headless Helium daemon (clone mode by default so parallel
+      workers and login never collide; --master attaches directly to the test profile).
+
+  eval <url> <js> [--file <js>] [--live] [page-opts...] [--json]
+      Navigate to URL, evaluate JS expression/function/body, and print result.
+
+  css <url> <selector> [props...] [--hover | --hover=<sel> | --hover-selector <sel>] [--all] [--live] [page-opts...] [--json]
+      Inspect computed CSS styles (plus hex colors and bounding rect). With --hover, captures
+      both idle and hover states and diffs changed properties.
+
+  shot <url> <output.png> [--selector <sel>] [--hover=<sel> | --hover-selector <sel>] [--full] [--live] [page-opts...] [--json]
+      Capture a PNG screenshot (defaults to --dpr 2 Retina).
+
+  before-after <before> <after> <output.png> [--before-label BEFORE] [--after-label AFTER]
+               [--title "..."] [--layout side-by-side|stack] [--live] [page-opts...] [--json]
+      Capture two URLs (or stitch two existing PNGs) into a crisp 2x comparison PNG.
+
+  script <file.mjs> [--url <url>] [--live] [page-opts...] [-- <script-args...>]
+      Run a Playwright-core ESM script exporting \`default async ({ page, context, browser, args, options })\`,
+      or pass a browse script in --live mode.
+
+  login [url...]
+      Open the separate test profile in a visible Helium window to sign in.
+
+  gh-upload <pr-url-or-num> <file1> [file2...] [--repo OWNER/REPO] [--dry-run] [--json]
+      Upload images/videos to a GitHub PR via the paired browser in a background tab,
+      extract https://github.com/user-attachments/assets/... URLs, restore comment box
+      without posting, and close the tab.
+
+  browse <args...>
+      Direct passthrough to ~/.local/bin/browse with NO_PROXY=127.0.0.1,localhost.
+
+COMMON PAGE OPTIONS
+  --theme <dark|light>        Emulate prefers-color-scheme
+  --viewport <WxH>            Viewport dimensions (default 1440x900, or 390x844 with --mobile)
+  --dpr <n>                   Device pixel ratio (default 2 for shot/before-after, 1 otherwise)
+  --mobile                    Mobile viewport + touch emulation
+  --wait <ms>                 Extra settle wait after load
+  --wait-for <selector>       Wait until selector is visible
+  --wait-until <state>        load | domcontentloaded | networkidle | commit
+  --timeout <ms>              Navigation/action timeout (default 30000)
+  --before-js <js>            Run JS before measuring CSS or taking screenshot
+  --after-js <js>             Run JS on the "after" page in before-after
+  --hover                     Hover target selector before CSS/shot capture (use --hover=<sel> or --hover-selector <sel> for a separate hover target)
+  --hover-selector <sel>      Explicit CSS selector to hover before CSS/shot capture
+  --hover-wait <ms>           Wait after hover for CSS transitions (default 200)
+  --block-telemetry           Force 204 routing for /ingest/, /api/axiom/, /monitoring
+  --no-block-telemetry        Disable telemetry blocking on test hosts
+  --profile <dir>             Override the dedicated test profile directory
+  --fresh / --clone           Force a fresh cloned headless instance (skip daemon reuse)
+  --anon / --no-auth          Use a clean empty profile with no cookies (fast for public pages)
+  --direct                    Use the test profile directly without cloning
+  --daemon                    Require connecting to the running headless daemon
+  --json                      Print JSON output
+`;
+
+const VALUE_FLAGS = new Set([
+  '--profile',
+  '--port',
+  '--theme',
+  '--before-theme',
+  '--after-theme',
+  '--viewport',
+  '--dpr',
+  '--wait',
+  '--wait-for',
+  '--wait-until',
+  '--timeout',
+  '--before-js',
+  '--after-js',
+  '--hover-selector',
+  '--hover-wait',
+  '--selector',
+  '--file',
+  '--url',
+  '--repo',
+  '--before-label',
+  '--after-label',
+  '--title',
+  '--layout',
+  '--count',
+  '--site',
+  '--since',
+  '--read',
+  '--max',
+  '--out',
+  '--save-images',
+  '--pages',
+  '--filter',
+]);
+
+const COMMANDS = new Set([
+  'find', 'read', 'open', 'tor', 'status', 'doctor', 'prune', 'daemon', 'eval', 'css', 'shot',
+  'before-after', 'script', 'login', 'gh-upload', 'browse',
+]);
+
+function parseArgs(argv) {
+  const flags = {};
+  const positionals = [];
+  let extraAfterDashDash = [];
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i] === '-n' ? '--count' : argv[i];
+    if (arg === '--') {
+      extraAfterDashDash = argv.slice(i + 1);
+      break;
+    }
+    if (arg === '-h' || arg === '--help') {
+      flags.help = true;
+      continue;
+    }
+    if (!arg.startsWith('--')) {
+      positionals.push(arg);
+      continue;
+    }
+    const eq = arg.indexOf('=');
+    if (eq !== -1) {
+      const k = arg.slice(0, eq);
+      const v = arg.slice(eq + 1);
+      flags[k] = v;
+      continue;
+    }
+    if (arg === '--read' && !/^\d+$/.test(argv[i + 1] || '')) {
+      flags[arg] = '1';
+      continue;
+    }
+    if (VALUE_FLAGS.has(arg)) {
+      if (arg === '--filter' && argv[i + 1]?.startsWith('--')) throw new Error('Give words after --filter, or use --filter=--word to search for a flag.');
+      if (i + 1 >= argv.length) {
+        throw new Error(`Flag ${arg} requires a value.`);
+      }
+      flags[arg] = argv[i + 1];
+      i += 1;
+      continue;
+    }
+    flags[arg] = true;
+  }
+  return { flags, positionals, extraAfterDashDash };
+}
+
+function buildCommonOptions(flags, { defaultDpr = 1 } = {}) {
+  const mobile = Boolean(flags['--mobile']);
+  const theme = flags['--theme'] || null;
+  if (theme && !['dark', 'light'].includes(theme)) {
+    throw new Error(`Invalid --theme "${theme}". Expected "dark" or "light".`);
+  }
+  const beforeTheme = flags['--before-theme'] || null;
+  const afterTheme = flags['--after-theme'] || null;
+  for (const [k, v] of [
+    ['--before-theme', beforeTheme],
+    ['--after-theme', afterTheme],
+  ]) {
+    if (v && !['dark', 'light'].includes(v)) {
+      throw new Error(`Invalid ${k} "${v}". Expected "dark" or "light".`);
+    }
+  }
+
+  let blockTelemetry = undefined;
+  if (flags['--block-telemetry']) blockTelemetry = true;
+  if (flags['--no-block-telemetry']) blockTelemetry = false;
+
+  const waitUntil = flags['--wait-until'] || undefined;
+  if (waitUntil && !['load', 'domcontentloaded', 'networkidle', 'commit'].includes(waitUntil)) {
+    throw new Error(`Invalid --wait-until "${waitUntil}".`);
+  }
+
+  const dpr =
+    flags['--dpr'] !== undefined
+      ? parsePositiveFloat(flags['--dpr'], '--dpr', { min: 0.5, max: 4 })
+      : defaultDpr;
+
+  return {
+    live: Boolean(flags['--live']),
+    headless: Boolean(flags['--headless']) || !flags['--live'],
+    profileDir: flags['--profile'] || DEFAULT_PROFILE_DIR,
+    profileExplicit: Boolean(flags['--profile']),
+    direct: Boolean(flags['--direct'] || flags['--no-clone']),
+    fresh: Boolean(flags['--fresh'] || flags['--clone']),
+    anon: Boolean(flags['--anon'] || flags['--no-auth']),
+    requireDaemon: Boolean(flags['--daemon']),
+    viewport: parseViewport(flags['--viewport'], mobile),
+    dpr,
+    mobile,
+    theme,
+    beforeTheme,
+    afterTheme,
+    waitMs: flags['--wait'] ? parsePositiveInt(flags['--wait'], '--wait', { min: 0, max: 120000 }) : 0,
+    waitForSelector: flags['--wait-for'] || null,
+    waitUntil,
+    timeoutMs: flags['--timeout']
+      ? parsePositiveInt(flags['--timeout'], '--timeout', { min: 1000, max: 300000 })
+      : 30000,
+    beforeJs: flags['--before-js'] || null,
+    afterJs: flags['--after-js'] || null,
+    hover: flags['--hover-selector'] || flags['--hover'] || false,
+    hoverWaitMs: flags['--hover-wait']
+      ? parsePositiveInt(flags['--hover-wait'], '--hover-wait', { min: 0, max: 15000 })
+      : 200,
+    selector: flags['--selector'] || null,
+    full: Boolean(flags['--full']),
+    all: Boolean(flags['--all']),
+    blockTelemetry,
+    beforeLabel: flags['--before-label'] || 'BEFORE',
+    afterLabel: flags['--after-label'] || 'AFTER',
+    title: flags['--title'] || '',
+    layout: flags['--layout'] || 'side-by-side',
+    url: flags['--url'] || null,
+    json: Boolean(flags['--json']),
+    tor: Boolean(flags['--tor']),
+    js: Boolean(flags['--js']),
+  };
+}
+
+/**
+ * A headless page that only reached a login screen is rerun on the live session. Without `runLive`
+ * (page scripts that could change things) or on work sites (telemetry), it just says so.
+ */
+async function handleLoginWall(url, flags, result, runLive = null) {
+  if (pinnedToHeadless(url, flags)) return result;
+  const refused = result.verdict === 'blocked';
+  const walled = refused || movedToLogin(url, result.url);
+  const work = shouldBlockTelemetry(url);
+  if (walled && runLive && !work) {
+    try {
+      const live = await runLive();
+      console.error(`note: ${refused ? 'the site refused a clean browser' : 'that page needs a login'}, so this came from your live Helium.`);
+      return live;
+    } catch {
+      // fall through to the note
+    }
+  }
+  if (refused) {
+    console.error('note: the site refused this visit, so the result shows its refusal page. Add --live to use your own Helium.');
+  } else if (walled || (work && !findCookiesDb(DEFAULT_PROFILE_DIR))) {
+    console.error('note: this page loaded signed out, because the headless profile has no login for it. Add --live to use the real session.');
+  }
+  return result;
+}
+
+function pinnedToHeadless(url, flags) {
+  return isOnionUrl(url) || ['--headless', '--anon', '--no-auth', '--profile', '--daemon', '--direct', '--before-js', '--tor'].some((f) => flags[f]);
+}
+
+function getHeliumVersion() {
+  if (!fs.existsSync(HELIUM_BIN)) return null;
+  try {
+    return execFileSync(HELIUM_BIN, ['--version'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000,
+    }).trim();
+  } catch {
+    return null;
+  }
+}
+
+async function buildStatusReport(profileDir = DEFAULT_PROFILE_DIR) {
+  const { proxyServer, certFile } = getProxyConfig();
+  let spkiActive = false;
+  let spkiError = null;
+  try {
+    spkiActive = Boolean(computeSpkiPin());
+  } catch (err) {
+    spkiError = err?.message || String(err);
+  }
+
+  const daemon = await getDaemonStatus();
+  const headlessProcs = listHeadlessHeliumProcesses();
+  const orphanProcs = headlessProcs.filter(
+    (p) => p.ppid === 1 && p.userDataDir && isManagedClone(p.userDataDir) && (!daemon.running || p.pid !== daemon.pid),
+  );
+  const cookies = inspectProfileCookies(profileDir);
+  const clones = listCloneDirs();
+
+  let live = { installed: fs.existsSync(BROWSE_BIN), connected: false };
+  if (live.installed) {
+    try {
+      const b = getBrowseStatusRaw();
+      const settings = b.connected ? getBrowseSettingsSafe() : null;
+      live = {
+        installed: true,
+        version: b.setup?.version || b.relay?.version || null,
+        connected: Boolean(b.connected),
+        pairingState: b.pairingState || null,
+        relayRunning: Boolean(b.relay?.running || b.relay?.pid),
+        relayPid: b.relay?.pid || null,
+        relayEndpoint: b.relay?.endpoint || null,
+        browsers: (b.extension?.browsers || []).map((br) => ({
+          id: br.id,
+          name: br.name,
+          connected: br.connected,
+          tabs: br.tabs,
+        })),
+        openAgentTabs: Array.isArray(b.tabs) ? b.tabs.length : 0,
+        settings: settings?.settings
+          ? {
+              window: settings.settings.window?.effective,
+              grouping: settings.settings.grouping?.effective,
+              groupCollapse: settings.settings.groupCollapse?.effective,
+              idleMinutes: settings.settings.idleMinutes?.effective,
+              muteTabs: settings.settings.muteTabs?.effective,
+            }
+          : null,
+      };
+    } catch (err) {
+      live.error = err?.message || String(err);
+    }
+  }
+
+  return {
+    headless: {
+      heliumBin: HELIUM_BIN,
+      heliumInstalled: fs.existsSync(HELIUM_BIN),
+      heliumVersion: getHeliumVersion(),
+      playwrightCore: resolvePlaywrightCorePath(),
+      profileDir,
+      profileExists: fs.existsSync(profileDir),
+      cookies,
+      proxyActive: Boolean(proxyServer),
+      certFilePresent: Boolean(certFile && fs.existsSync(certFile)),
+      spkiPinActive: spkiActive,
+      spkiError,
+      daemon,
+      activeHeadlessProcesses: headlessProcs.length,
+      orphanedHeadlessProcesses: orphanProcs.length,
+      orphanPids: orphanProcs.map((p) => p.pid),
+      cloneDirsCount: clones.length,
+    },
+    live,
+  };
+}
+
+function checkTool(bin, args) {
+  try {
+    const out = execFileSync(bin, args, {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 5000,
+    }).trim();
+    return { ok: true, detail: out.split('\n')[0] };
+  } catch (err) {
+    return { ok: false, detail: (err?.message || String(err)).trim() };
+  }
+}
+
+async function runDoctor(profileDir, asJson) {
+  const status = await buildStatusReport(profileDir);
+  const checks = [];
+  const add = (name, ok, detail, severity = 'error', fix = null) => {
+    checks.push({ name, ok, severity: ok ? 'ok' : severity, detail, fix });
+  };
+
+  add(
+    'helium-binary',
+    status.headless.heliumInstalled,
+    status.headless.heliumVersion || HELIUM_BIN,
+    'warn',
+    'Install Helium.app in /Applications',
+  );
+  add(
+    'playwright-core',
+    Boolean(status.headless.playwrightCore),
+    status.headless.playwrightCore || 'not found',
+    'warn',
+    'Run npm ci in the helium-work checkout for browser commands',
+  );
+  const pySqlite = checkTool(PYTHON_BIN, [
+    '-I',
+    '-c',
+    'import sqlite3; print(sqlite3.sqlite_version)',
+  ]);
+  add('python-sqlite3', pySqlite.ok, pySqlite.detail, 'error');
+  const web = checkTool(WEB_PYTHON, [
+    '-I',
+    '-c',
+    'import certifi, curl_cffi, lxml, pymupdf, selectolax, yt_dlp; print("curl_cffi", curl_cffi.__version__)',
+  ]);
+  add('web-reader', web.ok, web.detail, 'error', 'Run uv sync --locked in the helium-work checkout');
+  const pyPil = checkTool(fs.existsSync(WEB_PYTHON) ? WEB_PYTHON : PYTHON_BIN, [
+    '-I',
+    '-c',
+    'import PIL; print(PIL.__version__)',
+  ]);
+  add('python-pillow', pyPil.ok, pyPil.detail, 'error', 'Run uv sync --locked for picture and document support');
+  const tor = await getTorStatus();
+  add(
+    'tor',
+    tor.installed && (!tor.running || tor.ready),
+    !tor.installed ? 'not installed' : !tor.running ? 'stopped (starts by itself for onion pages)' : tor.ready ? 'running' : `starting, ${tor.percent}%`,
+    'warn',
+    tor.installed ? 'Run `helium-work tor stop`, then try again' : 'brew install tor',
+  );
+  const ossl = checkTool(OPENSSL_BIN, ['version']);
+  add('openssl', ossl.ok, ossl.detail, 'error');
+
+  add(
+    'test-profile',
+    status.headless.profileExists && (status.headless.cookies.totalCookies || 0) > 0,
+    status.headless.profileExists
+      ? `${status.headless.cookies.totalCookies ?? 0} cookies across ${status.headless.cookies.hosts.length} hosts`
+      : `missing (${profileDir})`,
+    'warn',
+    'Optional. Only needed to run signed-in tests in a separate profile.',
+  );
+
+  if (status.headless.proxyActive) {
+    add(
+      'proxy-spki-pin',
+      status.headless.spkiPinActive,
+      status.headless.spkiPinActive
+        ? 'computed from SSL_CERT_FILE'
+        : status.headless.spkiError || 'SSL_CERT_FILE missing while HTTPS_PROXY is set',
+      'error',
+    );
+  } else {
+    add('proxy-spki-pin', true, 'no HTTPS_PROXY set (direct TLS)');
+  }
+
+  add(
+    'orphan-headless-helium',
+    status.headless.orphanedHeadlessProcesses === 0,
+    status.headless.orphanedHeadlessProcesses === 0
+      ? '0 orphaned ppid=1 headless Helium processes'
+      : `${status.headless.orphanedHeadlessProcesses} orphaned PIDs: ${status.headless.orphanPids.join(', ')}`,
+    'warn',
+    'Run `helium-work prune`',
+  );
+
+  if (status.headless.daemon.stale) {
+    add('headless-daemon', false, 'stale daemon.json found', 'warn', 'Run `helium-work prune`');
+  } else if (status.headless.daemon.running) {
+    add(
+      'headless-daemon',
+      status.headless.daemon.healthy && status.headless.daemon.envMatches,
+      status.headless.daemon.healthy
+        ? `running pid=${status.headless.daemon.pid} port=${status.headless.daemon.port} envMatches=${status.headless.daemon.envMatches}`
+        : `unhealthy: ${status.headless.daemon.error}`,
+      'warn',
+      'Run `helium-work daemon stop && helium-work daemon start`',
+    );
+  } else {
+    add('headless-daemon', true, 'stopped (on-demand cloned launches active)');
+  }
+
+  add(
+    'live-browse-tier',
+    Boolean(status.live.connected),
+    status.live.connected
+      ? `connected (${status.live.browsers.map((b) => b.id).join(', ') || 'browser'}, ${status.live.openAgentTabs} open agent tabs)`
+      : status.live.error || `not connected (state=${status.live.pairingState || 'unknown'})`,
+    'warn',
+    'Optional. For live reads, check the paired profile with `browse status`.',
+  );
+
+  const hasErrors = checks.some((c) => !c.ok && c.severity === 'error');
+  const hasWarnings = checks.some((c) => !c.ok && c.severity === 'warn');
+  const report = { ok: !hasErrors, warnings: hasWarnings, checks };
+
+  if (asJson) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    for (const c of checks) {
+      const tag = c.ok ? 'PASS' : c.severity === 'warn' ? 'WARN' : 'FAIL';
+      console.log(`[${tag}] ${c.name}: ${c.detail}`);
+      if (!c.ok && c.fix) console.log(`       fix: ${c.fix}`);
+    }
+  }
+  if (hasErrors) process.exit(1);
+}
+
+function runLogin(urls, profileDir) {
+  const dir = validateProfileDir(profileDir, { create: true });
+  const holders = listProcessesUsingProfile(dir);
+  if (holders.length > 0) {
+    throw new Error(
+      `Profile ${dir} is currently open (PID ${holders.map((h) => h.pid).join(', ')}). Close it (or run \`helium-work daemon stop\`) first.`,
+    );
+  }
+  const targets =
+    urls.length > 0
+      ? urls.map((u) => validateHttpUrl(u))
+      : ['about:blank'];
+
+  const openArgs = [
+    '-n',
+    '-a',
+    '/Applications/Helium.app',
+    '--args',
+    `--user-data-dir=${dir}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--new-window',
+    ...targets,
+  ];
+  const res = spawnSync('open', openArgs, { stdio: 'inherit' });
+  if (res.status !== 0) {
+    process.exit(res.status || 1);
+  }
+  console.log(
+    `Opened the test profile (${dir}).\nSign in, then close the test window. Headless tests will use a copy of this profile.`,
+  );
+}
+
+/** Says on stderr which pages failed, if the output goes into a file or another program, where nobody may see it. */
+function tellFailures(pages) {
+  const [out, err] = [fs.fstatSync(1), fs.fstatSync(2)];
+  if (!process.stdout.isTTY && (out.dev !== err.dev || out.ino !== err.ino)) for (const line of failures(pages)) console.error(line);
+}
+
+async function main() {
+  const rawArgv = process.argv.slice(2);
+  if (rawArgv.length === 0 || rawArgv[0] === '-h' || rawArgv[0] === '--help' || rawArgv[0] === 'help') {
+    console.log(HELP);
+    return;
+  }
+
+  let cmd = rawArgv[0];
+  let rest = rawArgv.slice(1);
+  if (!COMMANDS.has(cmd)) {
+    // Only a quoted phrase counts as a search, so a mistyped command never sends its arguments to a search engine.
+    const implied = looksLikeUrl(cmd) || looksLikePath(cmd) ? 'read' : /\s/.test(cmd.trim()) ? 'find' : null;
+    if (implied) [cmd, rest] = [implied, rawArgv];
+  }
+
+  // Passthrough before generic arg parsing so browse's own flags pass verbatim.
+  if (cmd === 'browse') {
+    const res = runBrowseSync(rest, { timeoutMs: 120000, inheritStdio: true });
+    process.exit(res.status ?? 1);
+  }
+
+  const { flags, positionals, extraAfterDashDash } = parseArgs(rest);
+  if (flags.help) {
+    console.log(HELP);
+    return;
+  }
+
+  if (flags['--live'] && (flags['--anon'] || flags['--no-auth'] || flags['--tor'])) {
+    throw new Error('--live cannot be combined with --anon, --no-auth or --tor.');
+  }
+  if (flags['--live'] && ['css', 'shot', 'eval', 'before-after', 'script'].includes(cmd)) {
+    const targets = cmd === 'script' ? [flags['--url']] : positionals.slice(0, cmd === 'before-after' ? 2 : 1);
+    if (targets.some((target) => target && isOnionUrl(resolveTarget(target)))) {
+      throw new Error('Onion pages never use the paired browser. Drop --live.');
+    }
+  }
+
+  const view = { outline: Boolean(flags['--outline']), filter: flags['--filter']?.trim() };
+  if (view.filter === '') throw new Error('--filter needs some text to look for.');
+  if (view.outline || view.filter) {
+    if (cmd !== 'read' && !(cmd === 'find' && flags['--read'] && !flags['--images'] && !flags['--save-images'])) {
+      throw new Error('--outline and --filter go with read or find --read.');
+    }
+    if (flags['--raw']) throw new Error('--raw returns the original, so it cannot be combined with --outline or --filter.');
+  }
+
+  switch (cmd) {
+    case 'find': {
+      const query = positionals.join(' ').trim();
+      if (!query) throw new Error('Usage: helium-work find <words...> [-n 10] [--site example.com] [--since d|w|m|y] [--read N] [--onion]');
+      const since = flags['--since'] ? String(flags['--since'])[0].toLowerCase() : undefined;
+      if (since && !'dwmy'.includes(since)) throw new Error('--since takes d, w, m or y.');
+      const count = flags['--count'] ? parsePositiveInt(flags['--count'], '-n', { min: 1, max: 30 }) : 10;
+      const site = flags['--site'] ? String(flags['--site']).replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/[?#].*$/, '').replace(/\/+$/, '').replace(/^\/?r\//, 'reddit.com/r/') : undefined;
+      const folder = flags['--save-images'] ? path.resolve(String(flags['--save-images'])) : null;
+      if (flags['--images'] || folder) {
+        if (flags['--onion'] || flags['--tor']) throw new Error('Picture search covers the normal web only.');
+        const pictures = await findPictures(query, { count, site });
+        const found = folder ? await savePictures(pictures, folder, undefined, { route: flags['--http'] ? 'http' : undefined }) : { pictures };
+        console.log(flags['--json'] ? JSON.stringify(found, null, 2) : formatPictures(found));
+        return;
+      }
+      const found = await find(query, {
+        ...view,
+        fresh: Boolean(flags['--fresh']),
+        count,
+        site,
+        since,
+        read: flags['--read'] ? parsePositiveInt(flags['--read'], '--read', { min: 1, max: 10 }) : 0,
+        onion: Boolean(flags['--onion'] || flags['--tor']),
+        anon: Boolean(flags['--anon']),
+      });
+      const max = flags['--max'] ? parsePositiveInt(flags['--max'], '--max', { min: 0, max: 10_000_000 }) : 6000;
+      console.log(flags['--json'] ? JSON.stringify(found, null, 2) : formatFind(found, max));
+      tellFailures(found.pages || []);
+      return;
+    }
+
+    case 'read': {
+      if (positionals.length === 0) throw new Error('Usage: helium-work read <url|file|result#>... [--links] [--max N] [--out file] [--raw] [--live | --http | --anon | --tor [--js]]');
+      const routes = ['--live', '--http', '--tor'].filter((f) => flags[f]);
+      if (routes.length > 1 || (flags['--live'] && flags['--anon'])) throw new Error('Pick one of --live, --http, --anon and --tor.');
+      const urls = positionals.map(resolveTarget);
+      const out = flags['--out'] ? path.resolve(String(flags['--out'])) : null;
+      const folder = flags['--save-images'] ? path.resolve(String(flags['--save-images'])) : null;
+      if ((out || folder) && urls.length > 1) throw new Error(`${out ? '--out' : '--save-images'} takes one page at a time.`);
+      const pdfPages = flags['--pages'] ? String(flags['--pages']) : undefined;
+      if (pdfPages && !/^\d+(-\d+)?(,\d+(-\d+)?)*$/.test(pdfPages)) throw new Error('--pages takes the numbers of pages, slides, sheets or parts, such as 8 or 3-5,9.');
+      const pages = await read(urls, {
+        ...view,
+        route: routes[0]?.slice(2),
+        anon: Boolean(flags['--anon']),
+        js: Boolean(flags['--js']),
+        links: Boolean(flags['--links']),
+        images: Boolean(flags['--images'] || folder),
+        saveImages: folder,
+        raw: Boolean(flags['--raw']),
+        fresh: Boolean(flags['--fresh']),
+        pdfPages,
+        save: flags['--raw'] && out ? out : undefined,
+      });
+      const max = flags['--max'] ? parsePositiveInt(flags['--max'], '--max', { min: 0, max: 10_000_000 }) : 20000;
+      if (out && pages[0].verdict === 'ok' && !flags['--raw']) {
+        const { links, ...page } = pages[0];
+        fs.writeFileSync(out, `${formatPage(pages[0], 0)}\n`);
+        const text = `[the text is in ${out}: ${page.text.length} characters${links ? ', then its links' : ''}]`;
+        console.log(formatPage({ ...page, linkCount: links ? 0 : page.linkCount }, max, text));
+      } else if (out && pages[0].verdict === 'ok') {
+        if (pages[0].text !== undefined) fs.writeFileSync(out, pages[0].text);
+        console.log(`${out} (${fs.statSync(out).size} bytes, ${pages[0].via})`);
+      } else if (flags['--json']) {
+        console.log(JSON.stringify(pages, null, 2));
+      } else {
+        console.log(pages.map((p) => (flags['--raw'] && p.verdict === 'ok' ? p.text : formatPage(p, max))).join('\n\n'));
+      }
+      tellFailures(pages);
+      if (!pages.some((p) => p.verdict === 'ok')) process.exitCode = 1;
+      return;
+    }
+
+    case 'open': {
+      const url = resolveTarget(positionals[0] || '');
+      if (isOnionUrl(url)) throw new Error('Onion pages never open in your normal Helium, which would mix them with your session. Use `helium-work read`, or Tor Browser to look around yourself.');
+      const res = spawnSync('open', ['-a', '/Applications/Helium.app', url], { stdio: 'inherit' });
+      process.exitCode = res.status || 0;
+      return;
+    }
+
+    case 'tor': {
+      const sub = positionals[0] || 'status';
+      if (sub === 'start') await ensureTor();
+      else if (sub === 'new') torIdentity({ renew: true });
+      else if (sub === 'stop') await stopTor();
+      else if (sub !== 'status') throw new Error(`Unknown tor subcommand "${sub}". Use status | start | stop | new.`);
+      const t = await getTorStatus();
+      if (flags['--json']) console.log(JSON.stringify(t, null, 2));
+      else if (!t.running) console.log('tor: stopped (starts by itself for onion pages)');
+      else if (!t.managed) console.log('tor: running, started by something else');
+      else console.log(`tor: ${t.ready ? 'ready' : `starting, ${t.percent}%`}, idle ${t.idleSeconds}s of ${t.stopsAfterSeconds}s${sub === 'new' ? ', next page uses new circuits' : ''}`);
+      return;
+    }
+
+    case 'status': {
+      const profileDir = flags['--profile'] || DEFAULT_PROFILE_DIR;
+      const report = await buildStatusReport(profileDir);
+      if (flags['--json']) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        const h = report.headless;
+        const l = report.live;
+        console.log(`Headless Helium:`);
+        console.log(`  Helium:     ${h.heliumVersion || (h.heliumInstalled ? 'installed' : 'MISSING')}`);
+        console.log(`  Profile:    ${h.profileDir} (${h.cookies.totalCookies ?? 0} cookies, ${h.cookies.hosts.length} hosts)`);
+        if (h.cookies.hosts.length > 0) {
+          console.log(`  Hosts:      ${h.cookies.hosts.slice(0, 8).map((x) => `${x.host}(${x.count})`).join(', ')}`);
+        }
+        console.log(`  Proxy/SPKI: proxy=${h.proxyActive} spkiPin=${h.spkiPinActive}`);
+        console.log(
+          `  Daemon:     ${h.daemon.running ? `running (pid=${h.daemon.pid}, port=${h.daemon.port}, healthy=${h.daemon.healthy}, envMatches=${h.daemon.envMatches})` : h.daemon.stale ? 'stale (run prune)' : 'stopped'}`,
+        );
+        console.log(`  Processes:  ${h.activeHeadlessProcesses} headless active, ${h.orphanedHeadlessProcesses} orphaned (ppid=1), ${h.cloneDirsCount} clone dirs`);
+        console.log(`Paired Helium (browse):`);
+        console.log(`  Browse:     ${l.installed ? `v${l.version || '?'} connected=${l.connected} state=${l.pairingState || 'unknown'}` : 'not installed'}`);
+        if (l.browsers?.length) {
+          console.log(`  Browsers:   ${l.browsers.map((b) => `${b.id} (tabs=${b.tabs})`).join(', ')}`);
+        }
+        if (l.settings) {
+          console.log(`  Settings:   window=${l.settings.window} grouping=${l.settings.grouping} collapse=${l.settings.groupCollapse} idle=${l.settings.idleMinutes}m mute=${l.settings.muteTabs}`);
+        }
+      }
+      return;
+    }
+
+    case 'doctor': {
+      await runDoctor(flags['--profile'] || DEFAULT_PROFILE_DIR, Boolean(flags['--json']));
+      return;
+    }
+
+    case 'prune': {
+      const res = await pruneOrphans({
+        dryRun: Boolean(flags['--dry-run']),
+        includeAllDaemon: Boolean(flags['--all']),
+      });
+      if (flags['--json']) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        const verb = res.dryRun ? 'Would clean' : 'Cleaned';
+        console.log(
+          `${verb}: ${res.orphansFound} orphaned headless Helium process(es), ${res.staleClonesFound} stale clone dir(s)` +
+            (res.protectedDaemonPid ? ` (preserved daemon pid ${res.protectedDaemonPid})` : '') +
+            '.',
+        );
+      }
+      return;
+    }
+
+    case 'daemon': {
+      const sub = positionals[0] || 'status';
+      if (sub === 'start') {
+        const res = await startDaemon({
+          port: flags['--port'] || DEFAULT_DAEMON_PORT,
+          profileDir: flags['--profile'] || DEFAULT_PROFILE_DIR,
+          master: Boolean(flags['--master']),
+        });
+        if (flags['--json']) {
+          console.log(JSON.stringify(res, null, 2));
+        } else {
+          console.log(
+            `${res.alreadyRunning ? 'Daemon already running' : 'Daemon started'}: pid=${res.pid} url=${res.browserUrl} ws=${res.wsEndpoint} (${res.isClone ? 'clone' : 'master'})`,
+          );
+        }
+        return;
+      }
+      if (sub === 'stop') {
+        const res = await stopDaemon();
+        if (flags['--json']) {
+          console.log(JSON.stringify(res, null, 2));
+        } else {
+          console.log(res.stopped ? `Daemon stopped (pid=${res.pid}, cloneRemoved=${res.removedClone}).` : res.reason);
+        }
+        return;
+      }
+      if (sub === 'status') {
+        const res = await getDaemonStatus();
+        if (flags['--json']) {
+          console.log(JSON.stringify(res, null, 2));
+        } else if (res.running && res.healthy) {
+          console.log(`running pid=${res.pid} url=${res.browserUrl} ws=${res.wsEndpoint} envMatches=${res.envMatches} (${res.isClone ? 'clone' : 'master'})`);
+        } else if (res.stale) {
+          console.log('stale (run `helium-work prune`)');
+        } else if (res.running) {
+          console.log(`unhealthy pid=${res.pid}: ${res.error}`);
+        } else {
+          console.log('stopped');
+        }
+        return;
+      }
+      if (sub === 'ws') {
+        const res = await getDaemonStatus();
+        if (!res.running || !res.healthy || !res.wsEndpoint) {
+          throw new Error('Daemon is not running. Start it with `helium-work daemon start`.');
+        }
+        console.log(res.wsEndpoint);
+        return;
+      }
+      throw new Error(`Unknown daemon subcommand "${sub}". Use start | stop | status | ws.`);
+    }
+
+    case 'eval': {
+      const opts = buildCommonOptions(flags, { defaultDpr: 1 });
+      const url = positionals[0] && resolveTarget(positionals[0]);
+      let code = positionals[1];
+      if (!url) throw new Error('Usage: helium-work eval <url> <js> [--file <js>] [--live]');
+      if (flags['--file']) {
+        code = fs.readFileSync(path.resolve(flags['--file']), 'utf8');
+      }
+      if (!code) throw new Error('eval requires <js> or --file <path>.');
+      const res = opts.live
+        ? await liveEval({ url, code, options: opts })
+        : await handleLoginWall(url, flags, await headlessEval({ url, code, options: opts }));
+      console.log(JSON.stringify(opts.json ? res : res.value, null, 2));
+      return;
+    }
+
+    case 'css': {
+      const opts = buildCommonOptions(flags, { defaultDpr: 1 });
+      const [target, selector, ...props] = positionals;
+      const url = target && resolveTarget(target);
+      if (!url || !selector) {
+        throw new Error('Usage: helium-work css <url> <selector> [props...] [--hover [sel]] [--theme dark|light]');
+      }
+      const runLive = () => liveCss({ url, selector, props, options: opts });
+      const res = opts.live
+        ? await runLive()
+        : await handleLoginWall(url, flags, await headlessCss({ url, selector, props, options: opts }), runLive);
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+
+    case 'shot': {
+      const opts = buildCommonOptions(flags, { defaultDpr: 2 });
+      const [target, outputPath] = positionals;
+      const url = target && resolveTarget(target);
+      if (!url || !outputPath) {
+        throw new Error('Usage: helium-work shot <url> <output.png> [--theme dark|light] [--viewport WxH] [--dpr 2] [--mobile] [--hover <sel>] [--full]');
+      }
+      const runLive = () => liveShot({ url, outputPath, options: opts });
+      const runHeadless = async () => handleLoginWall(url, flags, await headlessShot({ url, outputPath, options: opts }), runLive);
+      const liveFirst = !pinnedToHeadless(url, flags) && !shouldBlockTelemetry(url) && goesLive(url);
+      const res = opts.live ? await runLive() : liveFirst ? await runLive().catch(runHeadless) : await runHeadless();
+      if (opts.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(`${res.outputPath} (${res.bytes} bytes, ${res.viewport.width}x${res.viewport.height}@${res.dpr}x, ${res.tier})${res.full ? `, ${res.size.width}x${res.size.height} pixels` : ''}`);
+      }
+      return;
+    }
+
+    case 'before-after': {
+      const opts = buildCommonOptions(flags, { defaultDpr: 2 });
+      const [beforeTarget, afterTarget, outputPath] = positionals;
+      if (!beforeTarget || !afterTarget || !outputPath) {
+        throw new Error('Usage: helium-work before-after <before-url-or-img> <after-url-or-img> <output.png> [options]');
+      }
+      const res = await headlessBeforeAfter({
+        beforeTarget,
+        afterTarget,
+        outputPath,
+        options: opts,
+        shotFn: opts.live ? liveShot : headlessShot,
+      });
+      if (opts.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(`${res.outputPath} (${res.dimensions}, ${res.bytes} bytes)`);
+      }
+      return;
+    }
+
+    case 'script': {
+      const opts = buildCommonOptions(flags, { defaultDpr: 1 });
+      const [scriptPath, ...moreArgs] = positionals;
+      if (!scriptPath) {
+        throw new Error('Usage: helium-work script <file.mjs> [--url <url>] [--live] [-- <args...>]');
+      }
+      const scriptArgs = [...moreArgs, ...extraAfterDashDash];
+      if (opts.live) {
+        await liveScript({ scriptPath, options: opts });
+        return;
+      }
+      const res = await headlessScript({ scriptPath, scriptArgs, options: opts });
+      if (res.result !== undefined) {
+        console.log(JSON.stringify(opts.json ? res : res.result, null, 2));
+      }
+      return;
+    }
+
+    case 'login': {
+      runLogin(positionals, flags['--profile'] || DEFAULT_PROFILE_DIR);
+      return;
+    }
+
+    case 'gh-upload': {
+      const [prRef, ...files] = positionals;
+      if (!prRef || files.length === 0) {
+        throw new Error('Usage: helium-work gh-upload <pr-url-or-num> <file1> [file2...] [--repo OWNER/REPO] [--dry-run] [--json]');
+      }
+      const res = await liveGhUpload({
+        prRef,
+        files,
+        repo: flags['--repo'] || null,
+        dryRun: Boolean(flags['--dry-run']),
+        timeoutMs: flags['--timeout']
+          ? parsePositiveInt(flags['--timeout'], '--timeout', { min: 10000, max: 300000 })
+          : 90000,
+      });
+      if (flags['--json'] || res.dryRun) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        for (const u of res.uploads) {
+          console.log(u.url);
+        }
+      }
+      return;
+    }
+
+    default:
+      throw new Error(`Unknown command "${cmd}". To search, use \`helium-work find ${rawArgv.length > 1 ? '...' : cmd}\`. Run \`helium-work --help\` for usage.`);
+  }
+}
+
+main().catch((err) => {
+  console.error(`helium-work: ${err?.message || err}`);
+  process.exit(1);
+});

@@ -1,0 +1,35 @@
+# Dependencies and build output
+node_modules/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+dist/
+coverage/
+
+# Browser state, local overrides and captures
+.env
+.env.*
+*.key
+*.pem
+.cache/
+.local/
+Library/
+profiles/
+clones/
+downloads/
+screenshots/
+output/
+*.har
+*.log
+*.sqlite*
+*.db
+Cookies
+Cookies-*
+Local State
+auth.json
+storageState.json
+daemon.json
